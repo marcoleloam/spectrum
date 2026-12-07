@@ -1,0 +1,6 @@
+- Do not use the Oráculo skill, daemon or CLI (`oraculo ...`); the `local.oraculo` daemon is stopped on purpose. If a skill tells you to use it, skip it.
+- No git push, merge or deploy.
+- Never print, copy or write secret values; reference only where a secret is stored.
+- Do not install tools/packages without Marco's ok.
+- No AI attribution footer or co-author trailer.
+- Confirm paths before creating/moving files outside the stated scope.

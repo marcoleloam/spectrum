@@ -1,0 +1,46 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Backups e temporários
+*.bak
+*.bak-*
+*.orig
+*.swp
+.DS_Store
+
+# Estado de runtime do Spectrum (vive em SPECTRUM_HOME=~/.t3/spectrum, nunca no Git)
+run/
+logs/
+*.log
+preflight-last.txt
+registry.json
+auth-inventory.*
+oraculo-*.json
+pr-candidates.md
+azure/
+**/az.sess
+**/azureProfile.json
+**/msal_token_cache.*
+**/accessTokens.json
+
+# Dreams: só templates entram; execuções ficam fora
+dreams/
+last-dream.json*
+decision.json
+deletions.json
+transcript-export.json
+manifest.json
+new-raw.json
+check-report.json
+PROMPT.md
+DIFF-SUMMARY*.md
+transcripts/
+inputs/
+
+# Segredos locais
+.env
+.env.*
+*.pem
+*.key
+*.p12

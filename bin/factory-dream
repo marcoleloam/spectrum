@@ -1,0 +1,2019 @@
+#!/usr/bin/env python3
+"""Spectrum dream CLI (spectrum dream <sub>; legacy alias: factory-dream dream-<sub>).
+Bookends for a T3-hosted wiki compile.
+
+Subcommands:
+  dream-prepare <project>            staging worktree + inputs; never edits master
+                                     and never writes the watermark
+  dream-check   <project> <branch>   deterministic gates (links, identity,
+                                     citations, literal quotes, deletions)
+  dream-diff    <project> <branch>
+  dream-status  <project>            watermark, cursors, staging dirs, decisions
+  dream-reindex <project> <branch>   regenerate wiki/index.md in the dream worktree
+  dream-merge   <project> <branch> --yes
+                                     check, merge --no-ff into master, regenerate
+                                     index.md, append log.md, then (and only then)
+                                     write last-dream.json
+  dream-discard <project> <branch> --yes
+                                     record that a dream was discarded (no git change)
+  dream-gc      <project> [--days 7] [--yes]
+                                     delete inputs/transcripts/ of dreams merged or
+                                     discarded more than N days ago (dry run without
+                                     --yes; dreams still in review are never touched)
+
+Deletions must be declared in <dream_home>/<date>/inputs/deletions.json
+(classes A/B/C, see dreams/analysis/2026-11-12-deletion-policy.md).
+
+It must not write to the vault's master branch except in dream-merge --yes.
+Transcripts stay under $SPECTRUM_HOME/dreams/ (default ~/.t3/spectrum), not in the published wiki.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unicodedata
+from pathlib import Path
+
+SPECTRUM_HOME = Path(os.environ.get("SPECTRUM_HOME") or os.environ.get("FACTORY_ROOT")
+                    or Path.home() / ".t3" / "spectrum").expanduser()
+REPO_ROOT = Path(__file__).resolve().parent.parent
+TEMPLATES = REPO_ROOT / "templates"
+sys.path.insert(0, str(REPO_ROOT / "bin"))
+import _handoff as H
+DEFAULT_VAULT = Path.home() / "Obsidian" / "Oraculo"
+T3_STATE = Path(os.environ.get("FACTORY_T3_STATE", Path.home() / ".t3" / "userdata" / "statev2.sqlite")).expanduser()
+ZONE_LABEL = "America/Sao_Paulo"
+MAX_TRANSCRIPTS = 100
+MAX_PAGE_BYTES = 128 * 1024
+MAX_WIKI_GROWTH_BYTES = 8 * 1024 * 1024
+MAX_TRANSCRIPT_FILE_BYTES = 1_500_000
+MAX_TRANSCRIPT_PARTS = 3
+TRANSCRIPT_HEAD_SHARE = 0.25
+TRANSCRIPT_RETENTION_DAYS = 7
+DELETION_BULK_SHARE = 0.25
+# A run that ended for any reason; a later run on the same thread is read as a delta.
+TERMINAL_RUN_STATUSES = frozenset({"completed", "failed", "interrupted", "cancelled"})
+TRANSCRIPT_MSG_RE = re.compile(r"^## (\S+) (\d{4}-\d{2}-\d{2}T[0-9:.]+Z?)[ \t]*$", re.MULTILINE)
+REVIEWED_RE = re.compile(r"^reviewed:\s*true\s*$", re.MULTILINE | re.IGNORECASE)
+FRONTMATTER_RE = re.compile(r"^---\n(.*?)\n---\n", re.DOTALL)
+WIKILINK_RE = re.compile(r"\[\[([^\]|#]+)(?:[#|][^\]]*)?\]\]")
+MD_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
+THREAD_RE = re.compile(r"t3-thread://v1/([A-Za-z0-9:%._~+-]+)")
+RAW_RE = re.compile(r"raw/([0-9a-f]{64})")
+QUOTE_RE = re.compile(r"«([^«»]{3,4000})»")
+# Gaps allowed inside a literal quote: ellipsis and short editorial insertions in [ ].
+ELLIPSIS_RE = re.compile(r"\s*(?:\[[^\[\]]{1,80}\]|…|\.\.\.)\s*")
+TOPKEY_RE = re.compile(r"^([A-Za-z_][\w-]*):(?:[ \t]+(.*))?$")
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[T ][0-9:.+Z-]+)?$")
+PAGE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,120}$")
+SECRET_RES = [
+    re.compile(r"-----BEGIN (?:RSA |OPENSSH |EC |DSA )?PRIVATE KEY-----"),
+    re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"),
+    re.compile(r"\bghp_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{20,}\b"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
+    re.compile(r"(?i)(api[_-]?key|secret|password|passwd|token)\s*[:=]\s*['\"][^'\"]{8,}['\"]"),
+    re.compile(r"(?i)(?:postgres|mysql|mongodb|redis)://[^\s]+:[^\s]+@"),
+]
+# Minimal keys checked on every page (unchanged pages only warn).
+REQUIRED_FRONTMATTER = ("page_id", "project_id", "type", "created", "updated")
+# Full schema keys (wiki/schema/config.md) enforced on new or changed pages.
+SCHEMA_FRONTMATTER = (
+    "type", "schema_version", "project_id", "page_id", "created", "updated",
+    "sources", "tags", "aliases", "reviewed",
+)
+LIST_KEYS = ("sources", "tags", "aliases")
+TYPE_BY_FOLDER = {"entities": "entity", "concepts": "concept", "sources": "source"}
+# Class A receipts: lines allowed to remain once title, status, timestamps and links are gone.
+RECEIPT_TEMPLATE_LINES = frozenset({
+    "publication receipt",
+    "task merged; deployment not observed",
+    "- merge is not deployment.",
+    "merge is not deployment.",
+    "## resumo",
+    "## limitações",
+    "## summary",
+    "## limitations",
+})
+RECEIPT_DROP_RE = re.compile(r"^(?:#\s.*|Work status:.*|Recorded:.*|Structured evidence and provenance:.*)$")
+DELETION_CLASSES = ("A", "B", "C")
+
+
+def die(msg: str, code: int = 1) -> None:
+    print(f"{os.environ.get('SPECTRUM_PROG', 'factory-dream')}: {msg}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def run(cmd: list[str], cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, cwd=cwd, check=check, text=True, capture_output=True)
+
+
+def today_sp() -> str:
+    # Box and Mac for this user are on America/Sao_Paulo.
+    return datetime.datetime.now().strftime("%Y-%m-%d")
+
+
+def now_iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+
+
+def load_tomls() -> list[dict]:
+    try:
+        import tomllib
+    except ImportError:  # pragma: no cover
+        import tomli as tomllib  # type: ignore
+    projects = []
+    folder = SPECTRUM_HOME / "projects"
+    if not folder.is_dir():
+        return projects
+    for path in sorted(folder.glob("*.toml")):
+        data = tomllib.loads(path.read_text())
+        data["_toml"] = str(path)
+        data.setdefault("id", path.stem)
+        projects.append(data)
+    return projects
+
+
+def resolve_project(name: str) -> dict:
+    for item in load_tomls():
+        if name in {item.get("id"), item.get("t3_project_id"), Path(item.get("_toml", "")).stem}:
+            return item
+    # Allow a bare uuid that already exists in the vault even without a toml.
+    vault = vault_root() / "projects" / name
+    if vault.is_dir():
+        return {"id": name, "t3_project_id": name, "repo_path": ""}
+    die(f"unknown project {name!r} (check $SPECTRUM_HOME/projects or the vault)")
+
+
+def vault_root() -> Path:
+    return Path(os.environ.get("FACTORY_VAULT", DEFAULT_VAULT)).expanduser()
+
+
+def project_corpus(proj: dict) -> Path:
+    return vault_root() / "projects" / proj["t3_project_id"]
+
+
+def dream_home(proj: dict, date: str | None = None) -> Path:
+    base = SPECTRUM_HOME / "dreams" / proj["id"]
+    return base / date if date else base
+
+
+def dream_dir_for_branch(proj: dict, branch: str) -> Path | None:
+    parts = branch.split("/")
+    if len(parts) == 3 and parts[0] == "dream":
+        return dream_home(proj, parts[2])
+    return None
+
+
+def last_dream_path(proj: dict) -> Path:
+    return dream_home(proj) / "last-dream.json"
+
+
+def compiler_live(proj: dict) -> bool:
+    # Factory is the only writer of master since 2026-11-12; a project can
+    # opt back in with [dream] compiler_live = true in its toml.
+    return bool((proj.get("dream") or {}).get("compiler_live", False))
+
+
+def read_watermark(proj: dict, since: str | None) -> dict:
+    path = last_dream_path(proj)
+    data = json.loads(path.read_text()) if path.is_file() else {}
+    if since:
+        data["since"] = since
+    return data
+
+
+def thread_cursors(watermark: dict) -> dict[str, dict]:
+    """Per-thread cursor {thread_id: {last_message_at, last_message_id}}.
+
+    Legacy watermarks only listed thread_ids; those are treated as read up to
+    merged_at so a thread that continued after the merge still yields a delta.
+    """
+    cursors = {k: dict(v) for k, v in (watermark.get("threads") or {}).items()}
+    legacy_at = watermark.get("merged_at") or ""
+    for tid in watermark.get("thread_ids") or []:
+        cursors.setdefault(tid, {"last_message_at": legacy_at, "last_message_id": ""})
+    return cursors
+
+
+def git(vault: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
+    return run(["git", "-C", str(vault), *args], check=check)
+
+
+def ensure_clean_master_not_required(vault: Path) -> None:
+    # Prepare may run while Obsidian has untracked files (e.g. "Segundo cérebro/").
+    # We only refuse if master itself has staged/unstaged tracked changes under projects/.
+    status = git(vault, "status", "--porcelain").stdout
+    blocked = []
+    for line in status.splitlines():
+        if line[:2] in {"??", "!!"}:
+            continue
+        path = line[3:]
+        if path.startswith("projects/") or " projects/" in f" {path} ":
+            blocked.append(line)
+    if blocked:
+        die("vault has tracked changes under projects/; commit or stash before a dream\n" + "\n".join(blocked))
+
+
+def redact_secrets(text: str) -> str:
+    for pat in SECRET_RES:
+        text = pat.sub("[REDACTED]", text)
+    return text
+
+
+def safe_thread_token(thread_id: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", thread_id).strip("_")
+    if not cleaned:
+        cleaned = "thread"
+    if len(cleaned) > 80:
+        digest = hashlib.sha256(thread_id.encode()).hexdigest()[:12]
+        cleaned = cleaned[:60].rstrip("_") + "_" + digest
+    return cleaned
+
+
+def parse_iso_ts(value: str | None) -> datetime.datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=datetime.timezone.utc)
+    return parsed
+
+
+def open_t3_state() -> sqlite3.Connection:
+    if not T3_STATE.is_file():
+        die(f"T3 state not found: {T3_STATE}")
+    con = sqlite3.connect(f"file:{T3_STATE}?mode=ro", uri=True, timeout=30)
+    con.row_factory = sqlite3.Row
+    return con
+
+
+def _thread_meta(payload_raw: str | None) -> dict:
+    try:
+        payload = json.loads(payload_raw or "{}")
+    except json.JSONDecodeError:
+        payload = {}
+    return {
+        "settled": payload.get("settledOverride") == "settled" or bool(payload.get("settledAt")),
+        "settled_at": payload.get("settledAt"),
+        "creation_source": payload.get("creationSource"),
+        "created_by": payload.get("createdBy"),
+        "branch": payload.get("branch"),
+        "worktree_path": payload.get("worktreePath"),
+        "model": ((payload.get("modelSelection") or {}) or {}).get("model"),
+    }
+
+
+def _after_cursor(created_at: str, message_id: str, cursor: dict | None) -> bool:
+    if not cursor:
+        return True
+    if cursor.get("approximate"):
+        # Timestamp-only cursor (no message_id). Inclusive when the export was
+        # cut there: re-reading the boundary message beats losing it.
+        at = cursor.get("last_message_at") or ""
+        return (created_at or "") >= at if cursor.get("inclusive") else (created_at or "") > at
+    return (created_at or "", message_id or "") > (cursor.get("last_message_at") or "", cursor.get("last_message_id") or "")
+
+
+# ---------------------------------------------------------------------------
+# Transcript export
+# ---------------------------------------------------------------------------
+
+def list_finished_threads(project_id: str, since: str | None, cursors: dict[str, dict]) -> tuple[list[dict], dict]:
+    """Eligible finished T3 threads for a project, oldest first (no cap).
+
+    Source of truth: ~/.t3/userdata/statev2.sqlite
+      orchestration_v2_projection_threads
+      orchestration_v2_projection_runs
+      orchestration_v2_projection_messages  (user/assistant text only)
+
+    A thread already read by an earlier dream stays eligible while it has
+    messages newer than its cursor. `since` is only an explicit operator
+    filter; the merge watermark no longer drops old, never-read threads.
+    """
+    info = {
+        "source": str(T3_STATE),
+        "tables": [
+            "orchestration_v2_projection_threads",
+            "orchestration_v2_projection_runs",
+            "orchestration_v2_projection_messages",
+        ],
+        "skipped": [],
+    }
+    since_dt = parse_iso_ts(since)
+    con = open_t3_state()
+    try:
+        rows = list(con.execute(
+            """
+            SELECT t.thread_id, t.title, t.default_provider, t.provider_instance_id,
+                   t.created_at, t.updated_at, t.deleted_at, t.archived_at, t.payload_json,
+                   r.status AS run_status, r.completed_at AS run_completed_at, r.ordinal AS run_ordinal,
+                   (SELECT m.created_at || char(31) || m.message_id
+                      FROM orchestration_v2_projection_messages m
+                     WHERE m.thread_id = t.thread_id
+                     ORDER BY m.created_at DESC, m.message_id DESC LIMIT 1) AS last_message
+            FROM orchestration_v2_projection_threads t
+            LEFT JOIN orchestration_v2_projection_runs r
+              ON r.thread_id = t.thread_id
+             AND r.ordinal = (
+                    SELECT MAX(r2.ordinal)
+                    FROM orchestration_v2_projection_runs r2
+                    WHERE r2.thread_id = t.thread_id
+               )
+            WHERE t.project_id = ?
+            """,
+            (project_id,),
+        ))
+    finally:
+        con.close()
+    selected: list[dict] = []
+    for row in rows:
+        tid = row["thread_id"]
+        title = row["title"] or ""
+        last_at, _, last_id = (row["last_message"] or "").partition("\x1f")
+        ended = row["run_completed_at"] or row["updated_at"]
+        reason = None
+        if row["deleted_at"]:
+            reason = "deleted"
+        elif title.lower().startswith("dream "):
+            reason = "previous_dream"
+        elif row["run_status"] is None:
+            reason = "no_runs"
+        elif row["run_status"] not in TERMINAL_RUN_STATUSES:
+            reason = f"in_flight:{row['run_status']}"
+        elif not last_at:
+            reason = "no_messages"
+        elif not _after_cursor(last_at, last_id, cursors.get(tid)):
+            reason = "no_new_messages"
+        elif since_dt and (parse_iso_ts(ended) or since_dt) < since_dt:
+            reason = "before_since"
+        if reason:
+            info["skipped"].append({"thread_id": tid, "reason": reason, "title": title[:120]})
+            continue
+        meta = _thread_meta(row["payload_json"])
+        selected.append({
+            "thread_id": tid,
+            "title": title,
+            "provider": row["default_provider"] or row["provider_instance_id"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "ended_at": ended,
+            "run_status": row["run_status"],
+            "cursor": cursors.get(tid),
+            **meta,
+        })
+    selected.sort(key=lambda item: (item.get("ended_at") or "", item["thread_id"]))
+    info["examined"] = len(rows)
+    info["eligible"] = len(selected)
+    return selected, info
+
+
+def plan_transcript_parts(sizes: list[int], header_bytes: int, cap: int = MAX_TRANSCRIPT_FILE_BYTES,
+                          max_parts: int = MAX_TRANSCRIPT_PARTS,
+                          head_share: float = TRANSCRIPT_HEAD_SHARE) -> tuple[list[list[int]], list[int]]:
+    """Split message blocks into parts of at most `cap` bytes.
+
+    Lossless while everything fits in `max_parts` parts. Beyond that, keep a
+    short head and a long tail (the newest messages always survive) and
+    return the omitted middle indexes.
+    """
+    budget = cap - header_bytes - 200
+    if budget <= 0:
+        raise ValueError("cap too small for header")
+
+    def pack(indexes: list[int]) -> list[list[int]]:
+        parts: list[list[int]] = []
+        current: list[int] = []
+        used = 0
+        for idx in indexes:
+            size = min(sizes[idx], budget)
+            if current and used + size > budget:
+                parts.append(current)
+                current, used = [], 0
+            current.append(idx)
+            used += size
+        if current:
+            parts.append(current)
+        return parts
+
+    everything = list(range(len(sizes)))
+    parts = pack(everything)
+    if len(parts) <= max_parts:
+        return parts, []
+    total_budget = budget * max_parts
+    head_budget = int(total_budget * head_share)
+    head: list[int] = []
+    used = 0
+    for idx in everything:
+        size = min(sizes[idx], budget)
+        if used + size > head_budget:
+            break
+        head.append(idx)
+        used += size
+    tail: list[int] = []
+    tail_used = 0
+    # Leave room for packing slack (one block per part boundary).
+    tail_budget = total_budget - used - budget // 2
+    for idx in reversed(everything[len(head):]):
+        size = min(sizes[idx], budget)
+        if tail_used + size > tail_budget:
+            break
+        tail.append(idx)
+        tail_used += size
+    tail.reverse()
+    kept = head + tail
+    omitted = [idx for idx in everything if idx not in set(kept)]
+    parts = pack(kept)
+    while len(parts) > max_parts and tail:
+        omitted.append(tail.pop(0))
+        parts = pack(head + tail)
+    return parts, sorted(omitted)
+
+
+def export_transcripts(project_id: str, dest_dir: Path, threads: list[dict], cap: int, handoff_roots: list[Path] | None = None) -> tuple[list[dict], list[dict], list[dict]]:
+    """Export the delta of each thread, oldest first, until `cap` threads.
+
+    Returns (exported, backlog, empty). Each exported item carries
+    cursor_to, the newest message written, consumed only after a merge.
+    """
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    exported: list[dict] = []
+    empty: list[dict] = []
+    backlog: list[dict] = []
+    con = open_t3_state()
+    try:
+        for pos, item in enumerate(threads):
+            if len(exported) >= cap:
+                backlog.extend(
+                    {"thread_id": t["thread_id"], "title": (t.get("title") or "")[:120],
+                     "ended_at": t.get("ended_at"), "cursor": t.get("cursor")}
+                    for t in threads[pos:]
+                )
+                break
+            tid = item["thread_id"]
+            cursor = item.get("cursor")
+            roots = list(handoff_roots or [])
+            if item.get("worktree_path"):
+                roots.insert(0, Path(item["worktree_path"]))
+            handoff = H.locate(tid, roots) if roots else {"ok": False, "error": "no_handoff"}
+            if handoff["ok"]:
+                # Read only cursor metadata, never the message bodies when a handoff is usable.
+                last = con.execute("SELECT created_at, message_id FROM orchestration_v2_projection_messages WHERE thread_id=? ORDER BY created_at DESC, message_id DESC LIMIT 1", (tid,)).fetchone()
+                if last is not None:
+                    body = "Source-kind: handoff\n\n" + redact_secrets(handoff["text"])
+                    entry = _write_thread_files(dest_dir, item, [(dict(last), body)], 0)
+                    entry.update(source_kind="handoff", handoff_path=handoff["path"],
+                                 handoff_sha256=hashlib.sha256(handoff["text"].encode()).hexdigest(),
+                                 messages_written=0, messages_new=0)
+                    exported.append(entry)
+                    continue
+            messages = list(con.execute(
+                """
+                SELECT message_id, role, created_at, payload_json
+                FROM orchestration_v2_projection_messages
+                WHERE thread_id = ?
+                ORDER BY created_at ASC, message_id ASC
+                """,
+                (tid,),
+            ))
+            blocks: list[tuple[dict, str]] = []
+            for msg in messages:
+                if not _after_cursor(msg["created_at"], msg["message_id"], cursor):
+                    continue
+                try:
+                    payload = json.loads(msg["payload_json"] or "{}")
+                except json.JSONDecodeError:
+                    payload = {}
+                text = payload.get("text") or ""
+                if not text.strip():
+                    continue
+                text = redact_secrets(text)
+                block = f"## {msg['role']} {msg['created_at']}\n\n{text.rstrip()}\n\n"
+                blocks.append(({"created_at": msg["created_at"], "message_id": msg["message_id"]}, block))
+            if not blocks:
+                empty.append({"thread_id": tid, "reason": "no_new_text"})
+                continue
+            entry = _write_thread_files(dest_dir, item, blocks, len(messages))
+            entry["source_kind"] = "transcript"
+            if handoff.get("errors"):
+                entry["handoff_errors"] = handoff["errors"]
+            exported.append(entry)
+        return exported, backlog, empty
+    finally:
+        con.close()
+
+
+def _write_thread_files(dest_dir: Path, item: dict, blocks: list[tuple[dict, str]], messages_total: int) -> dict:
+    tid = item["thread_id"]
+    cursor = item.get("cursor")
+    ended = item.get("ended_at") or item.get("updated_at") or ""
+    ended_token = re.sub(r"[^0-9T]", "", ended.replace("Z", "")) or today_sp().replace("-", "")
+    base = f"ended--{ended_token}--{safe_thread_token(tid)}"
+
+    def header(part: int, parts: int, omitted: int) -> str:
+        lines = [
+            f"# Thread {tid}",
+            f"Title: {item.get('title') or ''}",
+            f"Provider: {item.get('provider') or ''}",
+            f"Model: {item.get('model') or ''}",
+            f"Created: {item.get('created_at') or ''}",
+            f"Updated: {item.get('updated_at') or ''}",
+            f"Ended: {ended}",
+            f"Run-status: {item.get('run_status') or ''}",
+            f"Settled: {item.get('settled')}",
+            f"Creation-source: {item.get('creation_source') or ''}",
+            f"Delta-after: {(cursor or {}).get('last_message_at') or '(start)'}",
+            f"Part: {part}/{parts}",
+            f"Omitted-messages: {omitted}",
+            f"Cite-as: t3-thread://v1/{tid}",
+            "",
+            "",
+        ]
+        return "\n".join(lines)
+
+    sizes = [len(block.encode()) for _, block in blocks]
+    parts, omitted = plan_transcript_parts(sizes, len(header(9, 9, 999999).encode()))
+    files = []
+    omitted_set = set(omitted)
+    for number, indexes in enumerate(parts, start=1):
+        name = f"{base}.md" if len(parts) == 1 else f"{base}--part{number:02d}.md"
+        body = []
+        for pos, idx in enumerate(indexes):
+            if pos and indexes[pos - 1] + 1 != idx:
+                gap = idx - indexes[pos - 1] - 1
+                body.append(f"_[{gap} messages omitted here by the size cap; read them from the next dream or the T3 thread.]_\n\n")
+            body.append(blocks[idx][1][:MAX_TRANSCRIPT_FILE_BYTES - 2000])
+        if number > 1 and parts[number - 2][-1] + 1 != indexes[0]:
+            gap = indexes[0] - parts[number - 2][-1] - 1
+            body.insert(0, f"_[{gap} messages omitted before this part by the size cap.]_\n\n")
+        path = dest_dir / name
+        path.write_text(header(number, len(parts), len(omitted)) + "".join(body))
+        files.append({"file": name, "bytes": path.stat().st_size, "messages": len(indexes)})
+    omitted_ranges = []
+    if omitted:
+        omitted_ranges.append({
+            "first_at": blocks[omitted[0]][0]["created_at"],
+            "last_at": blocks[omitted[-1]][0]["created_at"],
+            "count": len(omitted),
+        })
+    return {
+        "thread_id": tid,
+        "title": item.get("title"),
+        "file": files[0]["file"],
+        "files": files,
+        "ended_at": ended,
+        "run_status": item.get("run_status"),
+        "settled": item.get("settled"),
+        "messages_total": messages_total,
+        "messages_new": len(blocks),
+        "messages_written": len(blocks) - len(omitted_set),
+        "bytes": sum(f["bytes"] for f in files),
+        "truncated": bool(omitted),
+        "omitted": omitted_ranges,
+        "cursor_from": cursor,
+        "cursor_to": {
+            "last_message_at": blocks[-1][0]["created_at"],
+            "last_message_id": blocks[-1][0]["message_id"],
+        },
+    }
+
+
+def resolve_instructions(proj: dict, corpus: Path) -> tuple[Path | None, str]:
+    candidates = [
+        corpus / "dream-instructions.md",
+        dream_home(proj) / "dream-instructions.md",
+        TEMPLATES / f"dream-instructions.{proj['id']}.md",
+        TEMPLATES / "dream-instructions.template.md",
+    ]
+    for path in candidates:
+        if path.is_file():
+            return path, str(path)
+    return None, "builtin"
+
+
+def prepare(args: argparse.Namespace) -> int:
+    proj = resolve_project(args.project)
+    vault = vault_root()
+    if not vault.is_dir():
+        die(f"vault not found: {vault}")
+    corpus = project_corpus(proj)
+    if not corpus.is_dir():
+        die(f"project not in vault yet: {corpus} (initialize before dreaming)")
+    ensure_clean_master_not_required(vault)
+    date = today_sp()
+    branch = f"dream/{proj['id']}/{date}"
+    dest = dream_home(proj, date)
+    worktree = dest / "wiki"
+    dest.mkdir(parents=True, exist_ok=True)
+    existing = git(vault, "rev-parse", "--verify", branch, check=False)
+    if worktree.exists() and not args.force:
+        print(f"reusing worktree {worktree} on {branch}")
+    else:
+        if worktree.exists() and args.force:
+            run(["git", "-C", str(vault), "worktree", "remove", "--force", str(worktree)], check=False)
+        if existing.returncode == 0 and args.force:
+            git(vault, "branch", "-D", branch, check=False)
+        try:
+            git(vault, "worktree", "add", "-b", branch, str(worktree), "master")
+        except subprocess.CalledProcessError as exc:
+            die(f"git worktree add failed: {exc.stderr or exc.stdout}")
+        print(f"created worktree {worktree} on {branch} from master")
+
+    inputs = dest / "inputs"
+    inputs.mkdir(exist_ok=True)
+    transcripts_dir = inputs / "transcripts"
+    transcripts_dir.mkdir(exist_ok=True)
+
+    # The watermark is read here and written only by dream-merge.
+    watermark = read_watermark(proj, None)
+    cursors = thread_cursors(watermark)
+    cap = min(args.limit, MAX_TRANSCRIPTS)
+    threads, export_info = list_finished_threads(proj["t3_project_id"], args.since, cursors)
+    handoff_roots = [Path(os.path.expandvars(proj["repo_path"])).expanduser()] if proj.get("repo_path") else []
+    exported, backlog, empty = export_transcripts(proj["t3_project_id"], transcripts_dir, threads, cap, handoff_roots)
+    export_notes = {
+        "status": "exported",
+        "source": export_info["source"],
+        "tables": export_info["tables"],
+        "cap": cap,
+        "order": "oldest_first",
+        "since": args.since,
+        "cursors_in": cursors,
+        "examined": export_info["examined"],
+        "eligible": export_info["eligible"],
+        "skipped_count": len(export_info["skipped"]) + len(empty),
+        "skipped": export_info["skipped"] + empty,
+        "backlog_count": len(backlog),
+        "backlog": backlog,
+        "threads": exported,
+    }
+    (inputs / "transcript-export.json").write_text(json.dumps(export_notes, indent=2) + "\n")
+    print(f"exported {len(exported)} transcripts to {transcripts_dir} ({len(backlog)} left in backlog)")
+
+    new_raw = []
+    raw_dir = corpus / "raw"
+    since_ts = None
+    if watermark.get("merged_at"):
+        parsed = parse_iso_ts(watermark["merged_at"])
+        since_ts = parsed.timestamp() if parsed else None
+    if raw_dir.is_dir():
+        for path in sorted(raw_dir.glob("*.md")):
+            if since_ts is None or path.stat().st_mtime >= since_ts:
+                digest = path.stem
+                new_raw.append({"path": str(path.relative_to(vault)), "sha256": digest})
+    (inputs / "new-raw.json").write_text(json.dumps(new_raw, indent=2) + "\n")
+
+    src_instr, instr_origin = resolve_instructions(proj, corpus)
+    dest_instr = inputs / "dream-instructions.md"
+    if src_instr is not None:
+        shutil.copyfile(src_instr, dest_instr)
+    else:
+        dest_instr.write_text("Focus on durable decisions. Do not edit reviewed pages.\n")
+        instr_origin = "builtin"
+
+    base = git(vault, "rev-parse", "master").stdout.strip()
+    manifest = {
+        "project": proj["id"],
+        "t3_project_id": proj["t3_project_id"],
+        "vault": str(vault),
+        "branch": branch,
+        "worktree": str(worktree),
+        "inputs": str(inputs),
+        "prompt": str(dest / "PROMPT.md"),
+        "base_commit": base,
+        "date": date,
+        "zone": ZONE_LABEL,
+        "model_default": args.model,
+        "two_phase": args.two_phase,
+        "transcript_cap": cap,
+        "transcript_count": len(exported),
+        "transcript_backlog_count": len(backlog),
+        "transcript_source": str(T3_STATE),
+        "watermark": watermark,
+        "new_raw_count": len(new_raw),
+        "deletions_manifest": str(inputs / "deletions.json"),
+        "instructions_origin": instr_origin,
+        "instructions_sha256": hashlib.sha256(dest_instr.read_bytes()).hexdigest(),
+        "launch": None,
+    }
+    (inputs / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    prompt = _prompt_text(proj, manifest)
+    (dest / "PROMPT.md").write_text(prompt)
+    print(f"wrote {dest / 'PROMPT.md'}")
+    print(f"inputs in {inputs}")
+    print("master was not modified.")
+    if args.launch:
+        print("`--launch` is proposed only: start the T3 thread yourself after review.")
+        return 2
+    print("Next: launch a T3 thread on this worktree with PROMPT.md, then spectrum dream check "
+          f"{proj['id']} {branch}")
+    return 0
+
+
+def _prompt_text(proj: dict, manifest: dict) -> str:
+    worktree = manifest["worktree"]
+    inputs = manifest["inputs"]
+    t3_id = manifest["t3_project_id"]
+    wiki = f"{worktree}/projects/{t3_id}/wiki"
+    return f"""# Dream: reorganize the wiki for {proj['id']}
+
+You are running a Factory dream (Karpathy LLM Wiki compile), not the Anthropic Dreams API.
+
+## Workspace (mandatory)
+
+Your T3 project checkout may be the project's code repo. Ignore it.
+Work only in this existing git worktree of the Obsidian vault:
+
+  {worktree}
+
+The branch is `{manifest['branch']}`. The vault `master` is off limits.
+Do not `git merge`, do not check out `master`, do not push, and do not
+modify `~/Obsidian/Oraculo` (the main checkout) or the project's code repo.
+
+Write only under:
+
+  {wiki}/entities/
+  {wiki}/concepts/
+  {wiki}/sources/
+
+and, if needed, `{worktree}/projects/{t3_id}/dream-suggestions.md` and
+`{inputs}/deletions.json`.
+
+Do not edit `raw/`, `reviews/`, `.obsidian/`, `index.md`, `log.md`,
+`wiki/schema/`, `AGENTS.md`, `CLAUDE.md`, or any other project.
+
+## Read, in this order
+
+1. Current store: `{wiki}/` (already in the worktree)
+2. Steering (high-level, not line edits): `{inputs}/dream-instructions.md`
+3. Finished T3 threads, oldest first (max {manifest['transcript_cap']}, this run has {manifest.get('transcript_count', '?')}): `{inputs}/transcripts/`.
+   For threads read by an earlier dream only the new messages are exported (`Delta-after`).
+   Large threads may come in parts; a part can say messages were omitted.
+4. New raw snapshots listed in `{inputs}/new-raw.json` (immutable files already in the worktree under `projects/{t3_id}/raw/`)
+
+Inputs prefer validated per-thread handoffs from the project repo/worktree; otherwise
+use user/assistant transcripts. Source-kind: handoff identifies a handoff snapshot.
+Preserve VERIFIED/INFERRED/UNKNOWN distinctions: a validation pass is not proof of a claim.
+Transcript fallback is exported from `~/.t3/userdata/statev2.sqlite`.
+Cite them as `t3-thread://v1/<threadId>` (the id is in each file header).
+Do not copy a full transcript into a wiki page. Prefer recent settled threads
+and durable decisions; skip one-off debugging. Do not claim to have read
+threads you did not actually use; say which ones the page is based on.
+
+## Write a reorganized wiki
+
+- Merge duplicates and collapse near-identical source or hash-named concept pages into durable named pages when they are the same decision.
+- Replace stale or contradicted values with the latest, and cite the source
+  (raw sha256 and/or `t3-thread://v1/<threadId>`) plus the date. Keep a short
+  Contradictions section with the superseded value and its source.
+- File new insights as small linked pages under wiki/entities, wiki/concepts,
+  or wiki/sources, named `{t3_id}--<slug>.md`, in pt-BR, with required
+  frontmatter (`page_id`, `project_id`, `type`, `schema_version`, `created`,
+  `updated`, `aliases`, `tags`, `reviewed`, and `sources` as a non-empty YAML
+  list of full vault-relative wiki-links, including at least one raw or
+  `t3-thread://` source). Preserve `page_id` and `created` on existing pages.
+- Wiki-links must be full vault-relative paths to files that exist, e.g.
+  `[[projects/{t3_id}/wiki/concepts/{t3_id}--slug]]`.
+- Text between « » is a literal quote: copy it exactly from the cited raw or
+  thread. Otherwise write it as an identified paraphrase without « ».
+- Leave `reviewed: true` pages byte-identical. Put suggestions in
+  `projects/{t3_id}/dream-suggestions.md` if needed.
+- Never write secrets, tokens, PATs, or connection strings.
+
+## Deleting pages
+
+Follow the class A/B/C policy in `wiki/schema/config.md`. Declare every
+removed page in `{inputs}/deletions.json`:
+
+  {{"deletions": [{{"path": "projects/{t3_id}/wiki/<folder>/<file>.md", "class": "A|B|C",
+    "successors": ["projects/{t3_id}/wiki/<folder>/<file>.md"], "reason": "...",
+    "base_commit": "{manifest['base_commit']}"}}]}}
+
+Class B needs a successor that cites every raw/thread of the removed page,
+carries its decision quotes literally and takes over its aliases. Rewrite all
+links to a removed page. Never reuse a removed `page_id`. Class C is only for
+pages the operator approved by name for this dream.
+
+When finished, commit on this branch only (`{manifest['branch']}`) with an
+explicit path list. Leave index.md and log.md alone; `dream-merge`
+regenerates them. No AI attribution footers or co-author trailers in the commit.
+"""
+
+
+# ---------------------------------------------------------------------------
+# Page parsing
+# ---------------------------------------------------------------------------
+
+def _unquote(value: str) -> str:
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] == "'":
+        return value[1:-1].replace("''", "'")
+    if len(value) >= 2 and value[0] == value[-1] == '"':
+        return value[1:-1].replace('\\"', '"')
+    return value
+
+
+def _inline_value(value: str):
+    value = value.strip()
+    if value.startswith("[") and value.endswith("]"):
+        inner = value[1:-1].strip()
+        if not inner:
+            return []
+        return [_unquote(part) for part in inner.split(",") if part.strip()]
+    return _unquote(value)
+
+
+def _block_value(lines: list[str]):
+    """A YAML block: simple scalar list -> list[str]; anything else -> {"_block": lines}."""
+    content = [line for line in lines if line.strip()]
+    if not content:
+        return None
+    first = content[0]
+    indent = len(first) - len(first.lstrip())
+    if not first.lstrip().startswith("- "):
+        return {"_block": lines}
+    items: list[str] = []
+    for line in content:
+        stripped = line.lstrip()
+        cur = len(line) - len(stripped)
+        if cur == indent and stripped.startswith("- "):
+            items.append(stripped[2:])
+        elif cur > indent and items:
+            if re.match(r"^[\w-]+:(\s|$)", stripped):
+                return {"_block": lines}
+            items[-1] += " " + stripped
+        else:
+            return {"_block": lines}
+    return [_unquote(item) for item in items]
+
+
+def parse_frontmatter(text: str) -> dict:
+    match = FRONTMATTER_RE.match(text)
+    if not match:
+        return {}
+    raw = match.group(1)
+    meta: dict = {"_raw": raw, "_body": text[match.end():]}
+    key = None
+    block: list[str] = []
+
+    def flush() -> None:
+        if key is not None and meta.get(key) is None:
+            meta[key] = _block_value(block)
+
+    for line in raw.splitlines():
+        top = TOPKEY_RE.match(line)
+        if top and not line[:1].isspace():
+            flush()
+            key = top.group(1)
+            block = []
+            inline = top.group(2)
+            meta[key] = _inline_value(inline) if inline is not None and inline.strip() else None
+        else:
+            block.append(line)
+    flush()
+    return meta
+
+
+def as_list(value) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, list):
+        return [item for item in value if isinstance(item, str)]
+    if isinstance(value, str):
+        return [value] if value.strip() else []
+    return []
+
+
+def claims_decision_quotes(meta: dict) -> list[str]:
+    block = meta.get("claims")
+    if not isinstance(block, dict):
+        return []
+    lines = block.get("_block") or []
+    items: list[list[str]] = []
+    for line in lines:
+        if line.startswith("- "):
+            items.append([line])
+        elif items:
+            items[-1].append(line)
+    quotes = []
+    for item in items:
+        text = "\n".join(item)
+        if not re.search(r"(?m)^\s*-?\s*category:\s*decision\s*$", text):
+            continue
+        for pos, line in enumerate(item):
+            found = re.match(r"^(\s*)(?:-\s+)?quote:\s*(.*)$", line)
+            if not found:
+                continue
+            indent = len(found.group(1))
+            value = [found.group(2)]
+            for follow in item[pos + 1:]:
+                if follow.strip() and len(follow) - len(follow.lstrip()) > indent and not re.match(r"^\s*-?\s*[\w-]+:\s", follow):
+                    value.append(follow.strip())
+                else:
+                    break
+            joined = " ".join(part for part in value if part)
+            if joined:
+                quotes.append(_unquote(joined))
+    return quotes
+
+
+def page_body(text: str) -> str:
+    match = FRONTMATTER_RE.match(text)
+    return text[match.end():] if match else text
+
+
+def wikilinks(text: str) -> list[str]:
+    return [target.strip() for target in WIKILINK_RE.findall(text)]
+
+
+def thread_ids(text: str) -> set[str]:
+    return {tid.rstrip(".,;:") for tid in THREAD_RE.findall(text)}
+
+
+def raw_refs(text: str) -> set[str]:
+    return set(RAW_RE.findall(text))
+
+
+def primary_refs(text: str) -> set[tuple[str, str]]:
+    refs = {("raw", sha) for sha in raw_refs(text)}
+    refs.update(("thread", tid) for tid in thread_ids(text))
+    return refs
+
+
+def norm_text(text: str) -> str:
+    text = unicodedata.normalize("NFC", text).replace(" ", " ")
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def has_citation(meta: dict, text: str) -> bool:
+    """True only for a real citation: a non-empty sources list, a source_note,
+    or a t3-thread reference in the body. An empty YAML list does not count."""
+    if any(item.strip() for item in as_list(meta.get("sources"))):
+        return True
+    if any(item.strip() for item in as_list(meta.get("source_note"))):
+        return True
+    if any(item.strip() for item in as_list(meta.get("source_hashes"))):
+        return True
+    return bool(THREAD_RE.search(page_body(text)))
+
+
+def iter_wiki_pages(root: Path) -> list[Path]:
+    pages = []
+    for folder in TYPE_BY_FOLDER:
+        folder_path = root / folder
+        if folder_path.is_dir():
+            pages.extend(sorted(folder_path.glob("*.md")))
+    return pages
+
+
+def generate_index(project_dir: Path, project_id: str) -> str:
+    """index.md in the format the vault already uses: every entity/concept/source
+    page as a full wiki-link, sorted by path, no removed pages."""
+    wiki = project_dir / "wiki"
+    links = sorted(
+        f"projects/{project_id}/wiki/{path.relative_to(wiki).as_posix().removesuffix('.md')}"
+        for path in iter_wiki_pages(wiki)
+    )
+    return "# Índice\n\n" + "".join(f"- [[{link}]]\n" for link in links)
+
+
+def log_entry(date: str, branch: str, fields: list[tuple[str, str]]) -> str:
+    lines = [f"## [{date}] dream | {branch}", ""]
+    lines.extend(f"{key}: {value}" for key, value in fields)
+    return "\n".join(lines) + "\n"
+
+
+def append_log(text: str, entry: str) -> str:
+    if not text.endswith("\n"):
+        text += "\n"
+    return text + "\n" + entry
+
+
+# ---------------------------------------------------------------------------
+# Gates
+# ---------------------------------------------------------------------------
+
+class SourcePool:
+    """Resolves raw files, wiki pages and T3 threads to text for quote checks."""
+
+    def __init__(self, branch_proj: Path, master_proj: Path | None, project_id: str,
+                 transcripts_dir: Path | None = None, thread_loader=None):
+        self.branch_proj = branch_proj
+        self.master_proj = master_proj
+        self.project_id = project_id
+        self.transcripts_dir = transcripts_dir
+        self.thread_loader = thread_loader
+        self._cache: dict[tuple[str, str], str | None] = {}
+        self._transcripts: dict[str, list[Path]] | None = None
+
+    def _transcript_map(self) -> dict[str, list[Path]]:
+        if self._transcripts is None:
+            mapping: dict[str, list[Path]] = {}
+            if self.transcripts_dir and self.transcripts_dir.is_dir():
+                for path in sorted(self.transcripts_dir.glob("*.md")):
+                    with path.open(errors="replace") as handle:
+                        head = "".join(handle.readline() for _ in range(20))
+                    found = re.search(r"^Cite-as: t3-thread://v1/(\S+)$", head, re.MULTILINE)
+                    if found:
+                        mapping.setdefault(found.group(1), []).append(path)
+            self._transcripts = mapping
+        return self._transcripts
+
+    def text(self, kind: str, ref: str) -> str | None:
+        key = (kind, ref)
+        if key in self._cache:
+            return self._cache[key]
+        value = None
+        if kind == "raw":
+            for root in (self.branch_proj, self.master_proj):
+                if root is not None and (root / "raw" / f"{ref}.md").is_file():
+                    value = (root / "raw" / f"{ref}.md").read_text(errors="replace")
+                    break
+        elif kind == "thread":
+            files = self._transcript_map().get(ref, [])
+            chunks = [path.read_text(errors="replace") for path in files]
+            if self.thread_loader is not None:
+                loaded = self.thread_loader(ref)
+                if loaded:
+                    chunks.append(loaded)
+            value = "\n".join(chunks) if chunks else None
+        elif kind in {"page", "master_page"}:
+            roots = (self.branch_proj, self.master_proj) if kind == "page" else (self.master_proj,)
+            for root in roots:
+                path = _page_file(root, ref, self.project_id) if root is not None else None
+                if path is not None:
+                    value = path.read_text(errors="replace")
+                    break
+        self._cache[key] = norm_text(value) if value is not None else None
+        return self._cache[key]
+
+
+def _page_file(project_dir: Path, link: str, project_id: str) -> Path | None:
+    prefix = f"projects/{project_id}/"
+    if not link.startswith(prefix):
+        return None
+    rel = link[len(prefix):]
+    for candidate in (rel, rel + ".md"):
+        path = project_dir / candidate
+        if path.is_file():
+            return path
+    return None
+
+
+def sqlite_thread_loader(thread_id: str) -> str | None:
+    if not T3_STATE.is_file():
+        return None
+    try:
+        con = sqlite3.connect(f"file:{T3_STATE}?mode=ro", uri=True, timeout=30)
+    except sqlite3.Error:
+        return None
+    try:
+        rows = con.execute(
+            "SELECT payload_json FROM orchestration_v2_projection_messages WHERE thread_id = ? ORDER BY created_at, message_id",
+            (thread_id,),
+        ).fetchall()
+    except sqlite3.Error:
+        return None
+    finally:
+        con.close()
+    texts = []
+    for (payload_raw,) in rows:
+        try:
+            texts.append((json.loads(payload_raw or "{}").get("text") or ""))
+        except json.JSONDecodeError:
+            continue
+    return "\n".join(texts) if texts else None
+
+
+def _fragment_in(fragment: str, pool: str) -> bool:
+    if fragment in pool:
+        return True
+    # Adapting the case of the first letter to the sentence is allowed.
+    swapped = fragment[0].swapcase() + fragment[1:]
+    return swapped != fragment and swapped in pool
+
+
+def quote_found(quote: str, pools: list[str]) -> bool:
+    """Whitespace-normalized literal match; gaps only at ellipses / [insertions]."""
+    fragments = [frag for frag in ELLIPSIS_RE.split(norm_text(quote)) if len(frag) >= 3]
+    if not fragments:
+        return True
+    return any(all(_fragment_in(frag, pool) for frag in fragments) for pool in pools)
+
+
+def load_deletions(path: Path | None) -> dict | None:
+    if path is None or not path.is_file():
+        return None
+    data = json.loads(path.read_text())
+    if isinstance(data, list):
+        data = {"deletions": data}
+    data.setdefault("deletions", [])
+    data.setdefault("withdrawn", [])
+    return data
+
+
+def receipt_leftover(text: str) -> list[str]:
+    leftover = []
+    for line in page_body(text).splitlines():
+        stripped = line.strip()
+        if not stripped or RECEIPT_DROP_RE.match(stripped):
+            continue
+        without_links = WIKILINK_RE.sub("", stripped).strip(" -:;,.")
+        if not without_links:
+            continue
+        if stripped.casefold() in RECEIPT_TEMPLATE_LINES:
+            continue
+        leftover.append(stripped)
+    return leftover
+
+
+def is_compiler_page(meta: dict) -> bool:
+    return meta.get("compiler") is not None or bool(re.match(r"^c[0-9a-f]{40}$", str(meta.get("page_id") or "")))
+
+
+def collect_findings(branch_proj: Path, master_proj: Path, project_id: str, *,
+                     diff_names: set[str] | None = None,
+                     deletions: dict | None = None,
+                     transcripts_dir: Path | None = None,
+                     thread_loader=None,
+                     compiler_is_live: bool = False,
+                     base_commit: str | None = None) -> list[dict]:
+    """Page and deletion gates. Paths in findings are vault-relative.
+
+    branch_proj / master_proj are the `projects/<id>` directories of each tree.
+    A finding with "introduced": True is never downgraded to pre-existing.
+    """
+    findings: list[dict] = []
+    prefix = f"projects/{project_id}/"
+    wiki_prefix = f"{prefix}wiki/"
+    branch_wiki = branch_proj / "wiki"
+    master_wiki = master_proj / "wiki"
+
+    def add(code: str, path: str = "", detail: str = "", introduced: bool | None = None) -> None:
+        item = {"code": code, "path": path, "detail": detail}
+        if introduced is not None:
+            item["introduced"] = introduced
+        findings.append(item)
+
+    def vrel(wiki_root: Path, path: Path) -> str:
+        return wiki_prefix + path.relative_to(wiki_root).as_posix()
+
+    branch_pages = {vrel(branch_wiki, p): p for p in iter_wiki_pages(branch_wiki)}
+    master_pages = {vrel(master_wiki, p): p for p in iter_wiki_pages(master_wiki)} if master_wiki.is_dir() else {}
+    deleted = sorted(set(master_pages) - set(branch_pages))
+    deleted_links = {path.removesuffix(".md") for path in deleted}
+
+    known: set[str] = set()
+    for root in (branch_proj,):
+        for path in root.rglob("*"):
+            if path.is_file():
+                known.add(prefix + path.relative_to(root).as_posix())
+    shared_root = branch_proj.parent.parent / "shared"
+    if shared_root.is_dir():
+        for path in shared_root.rglob("*"):
+            if path.is_file():
+                known.add("shared/" + path.relative_to(shared_root).as_posix())
+
+    def link_exists(target: str) -> bool:
+        return target in known or f"{target}.md" in known
+
+    def changed(path: str) -> bool:
+        if diff_names is not None:
+            return path in diff_names
+        master = master_pages.get(path)
+        return master is None or master.read_bytes() != branch_pages[path].read_bytes()
+
+    pool = SourcePool(branch_proj, master_proj, project_id, transcripts_dir, thread_loader)
+    aliases_seen: dict[str, str] = {}
+    page_ids: dict[str, str] = {}
+    branch_meta: dict[str, dict] = {}
+    branch_text: dict[str, str] = {}
+
+    for rel, path in branch_pages.items():
+        text = path.read_text(errors="replace")
+        branch_text[rel] = text
+        folder = rel[len(wiki_prefix):].split("/")[0]
+        is_changed = changed(rel)
+        master = master_pages.get(rel)
+        old = master.read_text(errors="replace") if master is not None else None
+        old_meta = parse_frontmatter(old) if old is not None else {}
+        if path.stat().st_size > MAX_PAGE_BYTES:
+            add("page_too_large", rel, str(path.stat().st_size))
+        if not path.name.startswith(f"{project_id}--") or path.suffix != ".md":
+            add("invalid_page_path", rel)
+        meta = parse_frontmatter(text)
+        branch_meta[rel] = meta
+        if not meta:
+            add("frontmatter_required", rel)
+            continue
+        keys = SCHEMA_FRONTMATTER if is_changed else REQUIRED_FRONTMATTER
+        for key in keys:
+            if key not in meta:
+                add("frontmatter_missing", rel, key)
+        if is_changed:
+            if "schema_version" in meta and str(meta.get("schema_version")) != "1":
+                add("frontmatter_invalid", rel, f"schema_version={meta.get('schema_version')}")
+            for key in LIST_KEYS:
+                if key in meta and meta[key] is not None and not isinstance(meta[key], list):
+                    add("frontmatter_invalid", rel, f"{key} must be a YAML list")
+            if "reviewed" in meta and str(meta.get("reviewed")).lower() not in {"true", "false"}:
+                add("frontmatter_invalid", rel, "reviewed must be a boolean")
+            for key in ("created", "updated"):
+                value = meta.get(key)
+                if isinstance(value, str) and value and not DATE_RE.match(value):
+                    add("frontmatter_invalid", rel, f"{key}={value}")
+            if isinstance(meta.get("created"), str) and isinstance(meta.get("updated"), str):
+                if meta["updated"][:10] < meta["created"][:10]:
+                    add("updated_before_created", rel, f"{meta['created']} > {meta['updated']}")
+            page_id = meta.get("page_id")
+            if isinstance(page_id, str) and page_id and not PAGE_ID_RE.match(page_id):
+                add("frontmatter_invalid", rel, f"page_id={page_id}")
+        expected = TYPE_BY_FOLDER[folder]
+        if meta.get("type") and meta["type"] != expected:
+            add("page_folder_type_mismatch", rel, str(meta.get("type", "")))
+        if meta.get("project_id") and meta["project_id"] not in {project_id, "shared"}:
+            add("page_identity_mismatch", rel, str(meta["project_id"]))
+        page_id = meta.get("page_id")
+        if isinstance(page_id, str) and page_id:
+            if page_id in page_ids:
+                add("duplicate_page_id", rel, page_ids[page_id])
+            page_ids[page_id] = rel
+        if old is not None:
+            if REVIEWED_RE.search(old) and old != text:
+                add("reviewed_page_protected", rel)
+            if str(old_meta.get("reviewed", "false")).lower() != str(meta.get("reviewed", "false")).lower():
+                add("reviewed_flag_changed", rel, f"{old_meta.get('reviewed')} -> {meta.get('reviewed')}")
+            if old_meta.get("page_id") and meta.get("page_id") and old_meta["page_id"] != meta["page_id"]:
+                add("page_id_changed", rel)
+            if old_meta.get("created") and old_meta.get("created") != meta.get("created"):
+                add("created_changed", rel, f"{old_meta.get('created')} -> {meta.get('created')}")
+        for pat in SECRET_RES:
+            if pat.search(text):
+                add("secret_detected", rel, pat.pattern)
+                break
+        old_links = set(wikilinks(old)) if old is not None else set()
+        for target in wikilinks(text):
+            if target.startswith(("http://", "https://")):
+                continue
+            if target.startswith("reviews/") or "/reviews/" in target:
+                add("review_reference_in_canonical", rel, target)
+                continue
+            bare = target.removesuffix(".md")
+            if bare in deleted_links:
+                add("deletion_dangling_link", rel, target, introduced=True)
+                continue
+            if link_exists(target):
+                continue
+            if target.startswith("projects/") and not target.startswith(prefix):
+                add("cross_project_link", rel, target)
+                continue
+            preexisting = target in old_links and not _tree_has(master_proj, prefix, target)
+            add("broken_link", rel, target, introduced=False if preexisting else None)
+        for alias in as_list(meta.get("aliases")):
+            key = alias.casefold().strip()
+            if not key:
+                continue
+            if key in aliases_seen and aliases_seen[key] != rel:
+                add("duplicate_alias", rel, f"{alias!r} also in {aliases_seen[key]}")
+            aliases_seen.setdefault(key, rel)
+        if is_changed:
+            if not has_citation(meta, text):
+                add("missing_citation_on_change", rel, "sources/source_note empty and no t3-thread reference")
+            elif not primary_refs(text):
+                add("missing_primary_source", rel, "no raw/ or t3-thread:// reference")
+            _check_quotes(add, rel, text, old, meta, pool, project_id)
+
+    _check_deletions(add, deletions, deleted, master_pages, branch_pages, branch_meta, branch_text,
+                     project_id, compiler_is_live, base_commit)
+    return findings
+
+
+def _tree_has(project_dir: Path, prefix: str, target: str) -> bool:
+    if not target.startswith(prefix):
+        return False
+    rel = target[len(prefix):]
+    return (project_dir / rel).is_file() or (project_dir / f"{rel}.md").is_file()
+
+
+def _check_quotes(add, rel: str, text: str, old: str | None, meta: dict, pool: SourcePool, project_id: str) -> None:
+    body = page_body(text)
+    old_norm = norm_text(page_body(old)) if old is not None else ""
+    page_targets = wikilinks(text)
+    page_raw = raw_refs(text)
+    page_threads = thread_ids(text)
+    for match in QUOTE_RE.finditer(body):
+        quote = match.group(1)
+        if norm_text(quote) and norm_text(quote) in old_norm:
+            continue  # quote already present on master; not introduced here
+        pools: list[str] = []
+        for sha in page_raw:
+            value = pool.text("raw", sha)
+            if value:
+                pools.append(value)
+        for tid in page_threads:
+            value = pool.text("thread", tid)
+            if value:
+                pools.append(value)
+        for target in page_targets:
+            if "/wiki/" not in target:
+                continue
+            # Text this dream wrote is not evidence for itself: a linked page
+            # counts with its master version only; its links are followed.
+            before = pool.text("master_page", target)
+            if before:
+                pools.append(before)
+            value = pool.text("page", target) or before
+            if not value:
+                continue
+            for sha in raw_refs(value):
+                hop = pool.text("raw", sha)
+                if hop:
+                    pools.append(hop)
+            for tid in thread_ids(value):
+                hop = pool.text("thread", tid)
+                if hop:
+                    pools.append(hop)
+        short = norm_text(quote)
+        short = short if len(short) <= 80 else short[:77] + "..."
+        if not pools:
+            add("quote_unsourced", rel, short)
+        elif not quote_found(quote, pools):
+            add("quote_not_literal", rel, short)
+
+
+def _check_deletions(add, deletions: dict | None, deleted: list[str], master_pages: dict, branch_pages: dict,
+                     branch_meta: dict, branch_text: dict, project_id: str, compiler_is_live: bool,
+                     base_commit: str | None) -> None:
+    prefix = f"projects/{project_id}/"
+    entries = (deletions or {}).get("deletions") or []
+    by_path: dict[str, dict] = {}
+    for entry in entries:
+        path = str(entry.get("path") or "")
+        if not path:
+            add("deletion_undeclared", "", "manifest entry without path", introduced=True)
+            continue
+        if path in by_path:
+            add("deletion_undeclared", path, "declared twice", introduced=True)
+        by_path[path] = entry
+
+    for entry in (deletions or {}).get("withdrawn") or []:
+        path = str(entry.get("path") or "")
+        if path in master_pages or path in branch_pages:
+            add("withdrawn_inconsistent", path, "withdrawn page must be absent from master and branch", introduced=True)
+
+    for path, entry in by_path.items():
+        protected = (
+            not path.startswith(prefix + "wiki/")
+            or "/raw/" in path
+            or "/schema/" in path
+            or path.endswith(("/index.md", "/log.md"))
+        )
+        if protected:
+            add("deletion_protected", path, "outside this project's entity/concept/source pages", introduced=True)
+            continue
+        if path not in deleted:
+            add("deletion_undeclared", path, "declared but the page was not removed", introduced=True)
+
+    removed_ids: dict[str, str] = {}
+    survivors_text = "\n".join(branch_text.values())
+    survivor_refs = primary_refs(survivors_text)
+    counts = {cls: 0 for cls in DELETION_CLASSES}
+    for path in deleted:
+        old = master_pages[path].read_text(errors="replace")
+        old_meta = parse_frontmatter(old)
+        if old_meta.get("page_id"):
+            removed_ids[str(old_meta["page_id"])] = path
+        entry = by_path.get(path)
+        if REVIEWED_RE.search(old):
+            add("deletion_protected", path, "reviewed: true", introduced=True)
+        if entry is None:
+            add("deletion_undeclared", path, "removed without a deletions.json entry", introduced=True)
+            continue
+        cls = str(entry.get("class") or "").upper()
+        if cls not in DELETION_CLASSES:
+            add("deletion_undeclared", path, f"unknown class {entry.get('class')!r}", introduced=True)
+            continue
+        counts[cls] += 1
+        if base_commit and entry.get("base_commit") and not base_commit.startswith(str(entry["base_commit"])) \
+                and not str(entry["base_commit"]).startswith(base_commit):
+            add("deletion_undeclared", path, f"base_commit {entry['base_commit']} != {base_commit}", introduced=True)
+        successors = [str(s) for s in entry.get("successors") or []]
+        missing = [s for s in successors if s not in branch_pages]
+        if missing:
+            add("deletion_successor_missing", path, ", ".join(missing), introduced=True)
+        successors = [s for s in successors if s in branch_pages]
+        if cls == "B" and not successors:
+            add("deletion_successor_missing", path, "class B needs a successor", introduced=True)
+        if cls == "C" and not (entry.get("approved_by") and entry.get("approved_at")):
+            add("deletion_unapproved", path, "class C needs approved_by and approved_at", introduced=True)
+        if compiler_is_live and is_compiler_page(old_meta):
+            add("deletion_generated_page_live", path, "compiler still writes this page", introduced=True)
+
+        refs = primary_refs(old)
+        if successors:
+            succ_refs = primary_refs("\n".join(branch_text[s] for s in successors))
+            lost = refs - succ_refs
+        else:
+            lost = refs - survivor_refs
+        if lost:
+            shown = ", ".join(sorted(f"{kind}:{ref[:12]}" for kind, ref in lost)[:5])
+            add("deletion_source_orphaned", path, f"{len(lost)} not cited by {'successors' if successors else 'any surviving page'}: {shown}", introduced=True)
+
+        if cls == "A":
+            leftover = receipt_leftover(old)
+            if leftover:
+                add("deletion_not_empty", path, leftover[0][:80], introduced=True)
+        if cls == "B" and successors:
+            succ_norm = norm_text("\n".join(branch_text[s] for s in successors))
+            quotes = claims_decision_quotes(old_meta) + [m.group(1) for m in QUOTE_RE.finditer(page_body(old))]
+            for quote in quotes:
+                if not quote_found(quote, [succ_norm]):
+                    short = norm_text(quote)[:80]
+                    add("deletion_decision_quote_lost", path, short, introduced=True)
+            succ_aliases = {a.casefold().strip() for s in successors for a in as_list(branch_meta.get(s, {}).get("aliases"))}
+            for alias in as_list(old_meta.get("aliases")):
+                if alias.casefold().strip() not in succ_aliases:
+                    add("deletion_alias_lost", path, alias, introduced=True)
+
+    for rel, meta in branch_meta.items():
+        page_id = str(meta.get("page_id") or "")
+        if page_id and page_id in removed_ids and rel not in master_pages:
+            add("deletion_page_id_reused", rel, f"{page_id} was {removed_ids[page_id]}", introduced=True)
+
+    if deleted and master_pages:
+        share = len(deleted) / len(master_pages)
+        if share > DELETION_BULK_SHARE and not (deletions or {}).get("bulk_approved_by"):
+            add("deletion_unapproved", "", f"{len(deleted)} of {len(master_pages)} pages ({share:.0%}) exceeds {DELETION_BULK_SHARE:.0%}", introduced=True)
+    if deletions is not None:
+        deletions["_counts"] = counts
+
+
+def classify_path(name: str, project_id: str) -> str | None:
+    """None when a diff path is allowed in a dream branch, else a finding code."""
+    prefix = f"projects/{project_id}/"
+    if name.startswith(prefix + "raw/"):
+        return "raw_modified"
+    if name == prefix + "dream-suggestions.md":
+        return None
+    if name.startswith(tuple(f"{prefix}wiki/{folder}/" for folder in TYPE_BY_FOLDER)):
+        return None
+    if name == prefix + "wiki/index.md":
+        return None  # must equal the regenerated index (checked separately)
+    if name == prefix + "wiki/schema/config.md":
+        return None  # narrow exception; always needs human review
+    if name == prefix + "wiki/log.md":
+        return "log_modified_in_branch"
+    return "diff_outside_wiki"
+
+
+def _diff_names(vault: Path, branch: str) -> list[str]:
+    out = git(vault, "diff", "--name-only", f"master...{branch}").stdout
+    return [line for line in out.splitlines() if line]
+
+
+def _diff_names_with_unstaged(worktree: Path, branch: str) -> list[str]:
+    """Names changed vs master, including uncommitted worktree edits."""
+    committed = set()
+    try:
+        out = run(["git", "-C", str(worktree), "diff", "--name-only", f"master...{branch}"]).stdout
+        committed.update(line for line in out.splitlines() if line)
+    except subprocess.CalledProcessError:
+        pass
+    uncommitted = run(["git", "-C", str(worktree), "diff", "--name-only", "HEAD"], check=False).stdout
+    untracked = run(["git", "-C", str(worktree), "ls-files", "--others", "--exclude-standard"], check=False).stdout
+    names = set(committed)
+    names.update(line for line in uncommitted.splitlines() if line)
+    names.update(line for line in untracked.splitlines() if line)
+    return sorted(names)
+
+
+def _extract_tree(vault: Path, ref: str, paths: list[str], dest: Path) -> None:
+    """Materialize `paths` of `ref` into `dest` without touching the vault's worktrees."""
+    dest.mkdir(parents=True, exist_ok=True)
+    present = [p for p in paths if git(vault, "cat-file", "-e", f"{ref}:{p}", check=False).returncode == 0]
+    if not present:
+        return
+    data = subprocess.run(["git", "-C", str(vault), "archive", "--format=tar", ref, *present],
+                          check=True, capture_output=True).stdout
+    with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+        tar.extractall(dest, filter="data")
+
+
+def _worktree_on_branch(worktree: Path, branch: str) -> bool:
+    if not worktree.is_dir():
+        return False
+    head = run(["git", "-C", str(worktree), "symbolic-ref", "--short", "-q", "HEAD"], check=False).stdout.strip()
+    return head == branch
+
+
+def run_check(proj: dict, branch: str, use_worktree: bool = True, thread_loader=sqlite_thread_loader) -> dict:
+    vault = vault_root()
+    pid = proj["t3_project_id"]
+    verify = git(vault, "rev-parse", "--verify", branch, check=False)
+    if verify.returncode != 0:
+        die(f"branch not found: {branch}")
+    dest = dream_dir_for_branch(proj, branch)
+    worktree = dest / "wiki" if dest is not None else None
+    live = use_worktree and worktree is not None and _worktree_on_branch(worktree, branch)
+    names = _diff_names_with_unstaged(worktree, branch) if live else _diff_names(vault, branch)
+    base_commit = git(vault, "merge-base", "master", branch).stdout.strip()
+    findings: list[dict] = []
+    for name in names:
+        code = classify_path(name, pid)
+        if code:
+            findings.append({"code": code, "path": name, "detail": ""})
+
+    inputs = dest / "inputs" if dest is not None else None
+    deletions = load_deletions(inputs / "deletions.json") if inputs is not None else None
+    transcripts_dir = inputs / "transcripts" if inputs is not None else None
+    with tempfile.TemporaryDirectory(prefix="factory-dream-") as tmp:
+        tmp_path = Path(tmp)
+        trees = [f"projects/{pid}", "shared"]
+        _extract_tree(vault, base_commit, trees, tmp_path / "master")
+        if live:
+            branch_proj = worktree / "projects" / pid
+        else:
+            _extract_tree(vault, branch, trees, tmp_path / "branch")
+            branch_proj = tmp_path / "branch" / "projects" / pid
+        master_proj = tmp_path / "master" / "projects" / pid
+        findings.extend(collect_findings(
+            branch_proj, master_proj, pid,
+            diff_names=set(names), deletions=deletions, transcripts_dir=transcripts_dir,
+            thread_loader=thread_loader, compiler_is_live=compiler_live(proj), base_commit=base_commit,
+        ))
+        index_rel = f"projects/{pid}/wiki/index.md"
+        expected_index = generate_index(branch_proj, pid)
+        index_path = branch_proj / "wiki" / "index.md"
+        current_index = index_path.read_text() if index_path.is_file() else ""
+        index_stale = current_index != expected_index
+        if index_rel in names and index_stale:
+            findings.append({"code": "index_mismatch", "path": index_rel,
+                             "detail": "index.md differs from the regenerated index", "introduced": True})
+
+    diff_set = set(names)
+    introduced, preexisting = [], []
+    for item in findings:
+        if "introduced" in item:
+            item["preexisting"] = not item.pop("introduced")
+        else:
+            item["preexisting"] = bool(item["path"]) and item["path"] not in diff_set
+        (preexisting if item["preexisting"] else introduced).append(item)
+
+    human = []
+    if f"projects/{pid}/wiki/schema/config.md" in diff_set:
+        human.append("schema/config.md changed")
+    counts = (deletions or {}).pop("_counts", None) if deletions is not None else None
+    deleted_total = sum((counts or {}).values()) if counts else 0
+    if deleted_total or any(f["code"].startswith("deletion_") for f in findings):
+        human.append("pages deleted")
+    if counts and counts.get("C"):
+        human.append("class C deletions")
+    return {
+        "branch": branch,
+        "ok": not introduced,
+        "auto_mergeable": False,
+        "human_review_required": human,
+        "base_commit": base_commit,
+        "checked_tree": "worktree" if live else "branch",
+        "deletions_manifest": str(inputs / "deletions.json") if inputs is not None else None,
+        "deletion_counts": counts or {},
+        "index_stale": index_stale,
+        "findings": findings,
+        "introduced_count": len(introduced),
+        "preexisting_count": len(preexisting),
+        "diff_files": names,
+        "zone": ZONE_LABEL,
+    }
+
+
+def check(args: argparse.Namespace) -> int:
+    proj = resolve_project(args.project)
+    report = run_check(proj, args.branch, use_worktree=getattr(args, "use_worktree", True))
+    text = json.dumps(report, indent=2, ensure_ascii=False) + "\n"
+    introduced = [f for f in report["findings"] if not f["preexisting"]]
+    preexisting = [f for f in report["findings"] if f["preexisting"]]
+    if args.json:
+        sys.stdout.write(text)
+    else:
+        print(f"{'PASS' if report['ok'] else 'FAIL'} {args.branch} ({len(introduced)} introduced, "
+              f"{len(preexisting)} pre-existing, {len(report['diff_files'])} files, tree={report['checked_tree']})")
+        if report["deletion_counts"]:
+            print("  deletions: " + " ".join(f"{k}={v}" for k, v in report["deletion_counts"].items()))
+        if report["human_review_required"]:
+            print("  human review required: " + "; ".join(report["human_review_required"]))
+        if report["index_stale"]:
+            print("  note: index.md is stale; dream-merge regenerates it (or run dream-reindex)")
+        for item in introduced:
+            print(f"  - {item['code']}: {item['path']} {item['detail']}".rstrip())
+        for item in preexisting:
+            print(f"  - WARN preexisting {item['code']}: {item['path']} {item['detail']}".rstrip())
+    dest = dream_dir_for_branch(proj, args.branch)
+    if dest is not None and dest.is_dir():
+        out_dir = dest / "inputs"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "check-report.json").write_text(text)
+    return 0 if report["ok"] else 1
+
+
+def diff_cmd(args: argparse.Namespace) -> int:
+    resolve_project(args.project)
+    vault = vault_root()
+    out = git(vault, "diff", "--stat", f"master...{args.branch}").stdout
+    sys.stdout.write(out)
+    print()
+    if args.stat_only:
+        return 0
+    sys.stdout.write(git(vault, "diff", f"master...{args.branch}").stdout)
+    return 0
+
+
+def read_decision(dream_dir: Path) -> dict | None:
+    path = dream_dir / "inputs" / "decision.json"
+    return json.loads(path.read_text()) if path.is_file() else None
+
+
+def write_decision(dream_dir: Path, decision: str, **extra) -> None:
+    path = dream_dir / "inputs" / "decision.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"decision": decision, "at": now_iso(), **extra}, indent=2) + "\n")
+
+
+def status_cmd(args: argparse.Namespace) -> int:
+    proj = resolve_project(args.project)
+    watermark = read_watermark(proj, None)
+    home = dream_home(proj)
+    print(f"project: {proj['id']}")
+    print(f"t3_project_id: {proj['t3_project_id']}")
+    if getattr(args, "json", False):
+        print(json.dumps(watermark, indent=2, ensure_ascii=False))
+    elif not watermark:
+        print("watermark: (none — first dream takes finished threads oldest first, cap 100)")
+    else:
+        cursors = thread_cursors(watermark)
+        approx = sum(1 for c in cursors.values() if c.get("approximate"))
+        partial = [tid for tid, c in cursors.items() if c.get("complete") is False]
+        print(f"last merge: {watermark.get('branch')} at {watermark.get('merged_at')} -> master {str(watermark.get('master_commit'))[:7]}")
+        print(f"consumed threads: {len(cursors)} (last dream: {len(watermark.get('consumed_threads') or [])}; "
+              f"{len(cursors) - approx} exact cursors, {approx} timestamp-only, {len(partial)} read in part)")
+        stored = watermark.get("backlog_count")
+        print(f"backlog recorded in last-dream.json: {stored if stored is not None else '(not recorded)'}")
+    live = compute_backlog(proj["t3_project_id"], thread_cursors(watermark))
+    if live["source"] == "t3_state":
+        detail = ", ".join(f"{k}={v}" for k, v in sorted(live["by_state"].items()))
+        print(f"backlog now: {live['count']} threads with unread messages ({detail})")
+    else:
+        print("backlog now: T3 state not readable")
+    if home.is_dir():
+        print("dream dirs:")
+        for child in sorted(home.iterdir()):
+            if child.is_dir() and child.name[0].isdigit():
+                decision = read_decision(child)
+                export = child / "inputs" / "transcript-export.json"
+                backlog = ""
+                if export.is_file():
+                    data = json.loads(export.read_text())
+                    if "backlog_count" in data:
+                        backlog = f" backlog={data['backlog_count']}"
+                state = f"{decision['decision']} at {decision['at']}" if decision else "in review"
+                print(f"  {child} [{state}]{backlog}")
+    return 0
+
+
+def reindex_cmd(args: argparse.Namespace) -> int:
+    proj = resolve_project(args.project)
+    dest = dream_dir_for_branch(proj, args.branch)
+    worktree = dest / "wiki" if dest is not None else None
+    if worktree is None or not _worktree_on_branch(worktree, args.branch):
+        die(f"dream worktree for {args.branch} not found")
+    project_dir = worktree / "projects" / proj["t3_project_id"]
+    path = project_dir / "wiki" / "index.md"
+    content = generate_index(project_dir, proj["t3_project_id"])
+    if path.is_file() and path.read_text() == content:
+        print("index.md already current")
+        return 0
+    path.write_text(content)
+    print(f"rewrote {path} (not committed)")
+    return 0
+
+
+def gc_cmd(args: argparse.Namespace) -> int:
+    proj = resolve_project(args.project)
+    home = dream_home(proj)
+    if not home.is_dir():
+        print("no dream dirs")
+        return 0
+    cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=args.days)
+    for child in sorted(home.iterdir()):
+        transcripts = child / "inputs" / "transcripts"
+        if not child.is_dir() or not transcripts.is_dir():
+            continue
+        decision = read_decision(child)
+        if not decision:
+            print(f"keep {transcripts} (dream still in review)")
+            continue
+        decided = parse_iso_ts(decision.get("at"))
+        if decided is None or decided > cutoff:
+            print(f"keep {transcripts} ({decision['decision']} at {decision.get('at')}, < {args.days} days)")
+            continue
+        if not args.yes:
+            print(f"would delete {transcripts} ({decision['decision']} at {decision['at']})")
+            continue
+        shutil.rmtree(transcripts)
+        print(f"deleted {transcripts}")
+    return 0
+
+
+def discard_cmd(args: argparse.Namespace) -> int:
+    if not args.yes:
+        die("refusing to record a discard without --yes")
+    proj = resolve_project(args.project)
+    dest = dream_dir_for_branch(proj, args.branch)
+    if dest is None or not dest.is_dir():
+        die(f"dream dir for {args.branch} not found")
+    if read_decision(dest):
+        die(f"dream already decided: {read_decision(dest)}")
+    write_decision(dest, "discarded", branch=args.branch)
+    print(f"recorded discard of {args.branch}; branch and worktree are left for you to remove")
+    return 0
+
+
+def cursor_from_transcript_files(transcripts_dir: Path, files: list[str]) -> str | None:
+    """Timestamp of the last `## <role> <iso>` block actually written in the files."""
+    last = None
+    for name in files:
+        path = transcripts_dir / name
+        if not name or not path.is_file():
+            continue
+        for match in TRANSCRIPT_MSG_RE.finditer(path.read_text(errors="replace")):
+            if last is None or match.group(2) > last:
+                last = match.group(2)
+    return last
+
+
+def consumed_from_export(inputs: Path) -> tuple[dict[str, dict], list[str], list[dict]]:
+    """Cursors for the threads a dream actually read, from its frozen inputs.
+
+    Uses cursor_to when the export has it (new format). Otherwise derives a
+    timestamp-only cursor from the last message written in the transcript
+    files (old format, no message_id). A truncated thread keeps its cursor at
+    the last message written, never at ended_at, so the rest is read later.
+    Returns (cursors, consumed ids, problems).
+    """
+    export_path = inputs / "transcript-export.json"
+    if not export_path.is_file():
+        return {}, [], [{"problem": "no transcript-export.json"}]
+    export = json.loads(export_path.read_text())
+    transcripts = inputs / "transcripts"
+    cursors: dict[str, dict] = {}
+    consumed: list[str] = []
+    problems: list[dict] = []
+    for item in export.get("threads") or []:
+        tid = item.get("thread_id")
+        if not tid:
+            continue
+        truncated = bool(item.get("truncated") or item.get("omitted"))
+        if item.get("cursor_to"):
+            cursor = {**item["cursor_to"], "source": "export"}
+            if item.get("omitted"):
+                cursor["omitted"] = sum(r.get("count", 0) for r in item["omitted"])
+        else:
+            files = [f.get("file") for f in item.get("files") or [] if f.get("file")] or [item.get("file") or ""]
+            at = cursor_from_transcript_files(transcripts, files)
+            if not at:
+                problems.append({"thread_id": tid, "problem": "no message header in transcript file"})
+                continue
+            cursor = {"last_message_at": at, "last_message_id": "", "approximate": "timestamp_only",
+                      "source": "transcript_file"}
+            if truncated:
+                cursor["inclusive"] = True
+        cursor["complete"] = not truncated
+        if item.get("messages_written") is not None:
+            cursor["messages_read"] = item["messages_written"]
+        if item.get("messages_total") is not None:
+            cursor["messages_total_at_export"] = item["messages_total"]
+        cursors[tid] = cursor
+        consumed.append(tid)
+    return cursors, consumed, problems
+
+
+def compute_backlog(project_id: str, cursors: dict[str, dict]) -> dict:
+    """Threads with messages not yet consumed: never read, partly read, or still running."""
+    if not T3_STATE.is_file():
+        return {"source": "unavailable", "count": None, "threads": []}
+    threads, info = list_finished_threads(project_id, None, cursors)
+    backlog = []
+    for item in threads:
+        cursor = cursors.get(item["thread_id"])
+        state = "never_read" if not cursor else ("partial" if cursor.get("complete") is False else "new_messages")
+        backlog.append({"thread_id": item["thread_id"], "title": (item.get("title") or "")[:120],
+                        "ended_at": item.get("ended_at"), "state": state})
+    for skipped in info["skipped"]:
+        cursor = cursors.get(skipped["thread_id"])
+        if skipped["reason"].startswith("in_flight:"):
+            state = "in_flight" if not cursor else "in_flight_partial"
+        elif skipped["reason"] == "no_runs" and not cursor:
+            state = "no_runs"  # has no run, so dream-prepare does not export it
+        else:
+            continue
+        backlog.append({"thread_id": skipped["thread_id"], "title": skipped.get("title", ""),
+                        "ended_at": None, "state": state})
+    counts: dict[str, int] = {}
+    for item in backlog:
+        counts[item["state"]] = counts.get(item["state"], 0) + 1
+    return {"source": "t3_state", "computed_at": now_iso(), "count": len(backlog), "by_state": counts, "threads": backlog}
+
+
+def build_watermark(proj: dict, dest: Path, previous: dict, fields: dict) -> dict:
+    cursors = thread_cursors(previous)
+    new, consumed, problems = consumed_from_export(dest / "inputs")
+    cursors.update(new)
+    backlog = compute_backlog(proj["t3_project_id"], cursors)
+    if backlog["source"] == "unavailable":
+        # Fall back to what the export recorded plus threads read only in part.
+        export_path = dest / "inputs" / "transcript-export.json"
+        stored = json.loads(export_path.read_text()).get("backlog") or [] if export_path.is_file() else []
+        partial = [{"thread_id": tid, "state": "partial"} for tid, c in new.items() if c.get("complete") is False]
+        threads = [{**b, "state": "never_read"} for b in stored] + partial
+        backlog = {"source": "export", "count": len(threads), "threads": threads}
+    exact = sum(1 for c in new.values() if not c.get("approximate"))
+    return {
+        **fields,
+        "consumed_threads": consumed,
+        "consumed_total": len(cursors),
+        "cursor_quality": {"exact": exact, "approximate": len(new) - exact,
+                           "partial": sum(1 for c in new.values() if c.get("complete") is False)},
+        "cursor_problems": problems,
+        "threads": cursors,
+        "backlog_count": backlog["count"],
+        "backlog": backlog,
+    }
+
+
+def merge_cmd(args: argparse.Namespace) -> int:
+    if not args.yes:
+        die("refusing to merge without --yes (default auto-merge is off)")
+    proj = resolve_project(args.project)
+    pid = proj["t3_project_id"]
+    vault = vault_root()
+    branch = args.branch
+    dest = dream_dir_for_branch(proj, branch)
+    if dest is None:
+        die(f"not a dream branch: {branch}")
+    if read_decision(dest):
+        die(f"dream already decided: {read_decision(dest)}")
+    worktree = dest / "wiki"
+    if worktree.is_dir():
+        dirty = run(["git", "-C", str(worktree), "status", "--porcelain", "--untracked-files=all", "--", "projects/"], check=False).stdout
+        if dirty.strip():
+            die("dream worktree has uncommitted changes under projects/; commit them on the branch first")
+    current = git(vault, "symbolic-ref", "--short", "-q", "HEAD", check=False).stdout.strip()
+    if current != "master":
+        die(f"vault checkout is on {current or 'a detached HEAD'}, not master")
+    ensure_clean_master_not_required(vault)
+
+    report = run_check(proj, branch, use_worktree=False)
+    if not report["ok"]:
+        for item in report["findings"]:
+            if not item["preexisting"]:
+                print(f"  - {item['code']}: {item['path']} {item['detail']}".rstrip(), file=sys.stderr)
+        die("dream-check failed; not merging")
+    names = _diff_names(vault, branch)
+    blocked = [n for n in names if classify_path(n, pid)]
+    if blocked:
+        die("diff has paths outside the dream scope: " + ", ".join(blocked))
+
+    master_before = git(vault, "rev-parse", "master").stdout.strip()
+    dream_commit = git(vault, "rev-parse", branch).stdout.strip()
+    merged = git(vault, "merge", "--no-ff", "--no-commit", branch, check=False)
+    if merged.returncode != 0:
+        git(vault, "merge", "--abort", check=False)
+        die(f"git merge failed and was aborted: {merged.stderr or merged.stdout}")
+    try:
+        staged = [n for n in git(vault, "diff", "--cached", "--name-only").stdout.splitlines() if n]
+        unexpected = sorted(set(staged) - set(names))
+        if unexpected:
+            raise RuntimeError("merge staged unexpected paths: " + ", ".join(unexpected))
+        project_dir = vault / "projects" / pid
+        index_path = project_dir / "wiki" / "index.md"
+        log_path = project_dir / "wiki" / "log.md"
+        index_path.write_text(generate_index(project_dir, pid))
+        counts = report.get("deletion_counts") or {}
+        date = today_sp()
+        fields = [
+            ("branch", branch),
+            ("base_commit", report["base_commit"]),
+            ("dream_commit", dream_commit),
+            ("deletions", " ".join(f"{cls}={counts.get(cls, 0)}" for cls in DELETION_CLASSES)),
+        ]
+        old_log = log_path.read_text() if log_path.is_file() else "# Log\n"
+        log_path.write_text(append_log(old_log, log_entry(date, branch, fields)))
+        rel_index = f"projects/{pid}/wiki/index.md"
+        rel_log = f"projects/{pid}/wiki/log.md"
+        git(vault, "add", "--", rel_index, rel_log)
+        git(vault, "commit", "-q", "-m", f"dream({proj['id']}): merge {branch}")
+    except (RuntimeError, subprocess.CalledProcessError) as exc:
+        git(vault, "merge", "--abort", check=False)
+        detail = exc.stderr if isinstance(exc, subprocess.CalledProcessError) else str(exc)
+        die(f"merge aborted: {detail}")
+    master_after = git(vault, "rev-parse", "master").stdout.strip()
+
+    # Only now does the watermark move.
+    watermark = build_watermark(proj, dest, read_watermark(proj, None), {
+        "project": proj["id"],
+        "branch": branch,
+        "date": date,
+        "merged_at": now_iso(),
+        "master_commit": master_after,
+        "master_before": master_before,
+        "dream_commit": dream_commit,
+        "base_commit": report["base_commit"],
+        "deletions": counts,
+    })
+    path = last_dream_path(proj)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(watermark, indent=2) + "\n")
+    write_decision(dest, "merged", branch=branch, master_commit=master_after)
+    print(f"merged {branch} into master: {master_before[:7]} -> {master_after[:7]}")
+    print(f"wrote {path}")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog=os.environ.get("SPECTRUM_PROG", "factory-dream"), description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("dream-prepare", help="Create staging worktree and inputs; never edit master")
+    p.add_argument("project")
+    p.add_argument("--since", help="ISO timestamp: only threads that ended after it (explicit filter)")
+    p.add_argument("--limit", type=int, default=MAX_TRANSCRIPTS)
+    p.add_argument("--launch", action="store_true", help="also launch the T3 thread (not wired in this draft)")
+    p.add_argument("--model", default="claude-sonnet-5-5")
+    p.add_argument("--two-phase", action="store_true")
+    p.add_argument("--force", action="store_true")
+
+    c = sub.add_parser("dream-check", help="Deterministic gates on a dream branch")
+    c.add_argument("project")
+    c.add_argument("branch")
+    c.add_argument("--json", action="store_true")
+    c.add_argument("--committed", dest="use_worktree", action="store_false",
+                   help="check the committed branch, ignoring uncommitted worktree edits")
+
+    d = sub.add_parser("dream-diff", help="git diff master...branch")
+    d.add_argument("project")
+    d.add_argument("branch")
+    d.add_argument("--stat-only", action="store_true")
+
+    s = sub.add_parser("dream-status", help="Show consumed threads, backlog, staging dirs and decisions")
+    s.add_argument("project")
+    s.add_argument("--json", action="store_true", help="print the raw last-dream.json")
+
+    r = sub.add_parser("dream-reindex", help="Regenerate wiki/index.md in the dream worktree (no commit)")
+    r.add_argument("project")
+    r.add_argument("branch")
+
+    m = sub.add_parser("dream-merge", help="Check, merge into master, regenerate index/log, write last-dream.json")
+    m.add_argument("project")
+    m.add_argument("branch")
+    m.add_argument("--yes", action="store_true")
+
+    x = sub.add_parser("dream-discard", help="Record a discarded dream (starts the retention clock)")
+    x.add_argument("project")
+    x.add_argument("branch")
+    x.add_argument("--yes", action="store_true")
+
+    g = sub.add_parser("dream-gc", help=f"Delete inputs/transcripts/ {TRANSCRIPT_RETENTION_DAYS} days after merge or discard")
+    g.add_argument("project")
+    g.add_argument("--days", type=int, default=TRANSCRIPT_RETENTION_DAYS)
+    g.add_argument("--yes", action="store_true", help="actually delete (default is a dry run)")
+
+    args = parser.parse_args()
+    handlers = {
+        "dream-prepare": prepare,
+        "dream-check": check,
+        "dream-diff": diff_cmd,
+        "dream-status": status_cmd,
+        "dream-reindex": reindex_cmd,
+        "dream-merge": merge_cmd,
+        "dream-discard": discard_cmd,
+        "dream-gc": gc_cmd,
+    }
+    return handlers[args.cmd](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main() or 0)

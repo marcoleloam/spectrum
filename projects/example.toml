@@ -1,0 +1,24 @@
+id = "example-project"
+repo_path = "~/projects/work/example-project"
+t3_project_id = "<t3-project-id>"
+
+[git.remotes.origin]
+host = "github.com"
+org = "<org>"
+repo = "<repo>"
+credential = "gh keyring"
+required = true
+renew = "gh auth login --hostname github.com --git-protocol https --web"
+
+[ci]
+systems = []
+pr_target = "main"
+
+[secrets]
+# Record only where a secret lives, never its value.
+items = [
+  { name = "Example API key", location = "Keychain service=example account=example" },
+]
+
+[models]
+default = "TBD"

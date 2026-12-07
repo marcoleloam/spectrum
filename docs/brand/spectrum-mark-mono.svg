@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" fill="currentColor">
+<!-- Spectrum, 2026. Prism / split beam. Flat geometry on a four-unit grid. -->
+<title>Spectrum — prism and three beams</title>
+<path d="M8 28h12v8H8zM20 32 40 8v48Zm6 0 10 12V20Z" fill-rule="evenodd"/>
+<path d="M44 16h12v8H44z"/>
+<path d="M44 28h12v8H44z"/>
+<path d="M44 40h12v8H44z"/>
+</svg>
